@@ -33,12 +33,12 @@
  * Time domain attack detector
  * dt, sr          Duration and samplerate of the frame
  * nbytes          Size in bytes of the frame
- * state           State of the Attack Detector
+ * attdet          Context of the Attack Detector
  * x               [-6..-1] Previous, [0..ns-1] Current samples
  * return          1: Attack detected  0: Otherwise
  */
 bool lc3_attdet_run(enum lc3_dt dt, enum lc3_srate sr,
-    unsigned nbytes, lc3_attdet_state_t *state, const float *x);
+    int nbytes, lc3_attdet_analysis_t *attdet, const float *x);
 
 
 #endif /* __LC3_ATTDET_H */
