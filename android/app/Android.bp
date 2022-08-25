@@ -293,7 +293,7 @@ android_library {
 // Bluetooth APK
 android_app {
     name: "Bluetooth",
-    certificate: ":com.android.bluetooth.certificate",
+    certificate: "bluetooth",
     static_libs: ["BluetoothLib"],
 
     apex_available: ["com.android.bt"],
@@ -387,9 +387,4 @@ genrule {
         " --javaPackage com.android.bluetooth --javaClass BluetoothStatsLog" +
         " --minApiLevel 33",
     out: ["com/android/bluetooth/BluetoothStatsLog.java"],
-}
-
-android_app_certificate {
-    name: "com.android.bluetooth.certificate",
-    certificate: "certs/com.android.bluetooth",
 }
