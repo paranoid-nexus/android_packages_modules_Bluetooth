@@ -23,16 +23,18 @@ class Test(ControllerTest):
         # channel and a selected advertising interval between the minimum and maximum advertising
         # intervals.
         controller.send_cmd(
-            hci.LeSetAdvertisingParameters(advertising_interval_min=LL_advertiser_advInterval_MIN,
-                                           advertising_interval_max=LL_advertiser_advInterval_MAX,
-                                           advertising_type=hci.AdvertisingType.ADV_NONCONN_IND,
-                                           own_address_type=hci.OwnAddressType.PUBLIC_DEVICE_ADDRESS,
-                                           advertising_channel_map=LL_advertiser_Adv_Channel_Map))
+            hci.LeSetAdvertisingParameters(
+                advertising_interval_min=LL_advertiser_advInterval_MIN,
+                advertising_interval_max=LL_advertiser_advInterval_MAX,
+                advertising_type=hci.AdvertisingType.ADV_NONCONN_IND,
+                own_address_type=hci.OwnAddressType.PUBLIC_DEVICE_ADDRESS,
+                advertising_channel_map=LL_advertiser_Adv_Channel_Map,
+                advertising_filter_policy=hci.AdvertisingFilterPolicy.LISTED_SCAN_AND_CONNECT))
 
         await self.expect_evt(
             hci.LeSetAdvertisingParametersComplete(status=ErrorCode.SUCCESS, num_hci_command_packets=1))
 
-        controller.send_cmd(hci.LeSetAdvertisingData())
+        controller.send_cmd(hci.LeSetAdvertisingDataRaw())
 
         await self.expect_evt(hci.LeSetAdvertisingDataComplete(status=ErrorCode.SUCCESS, num_hci_command_packets=1))
 
