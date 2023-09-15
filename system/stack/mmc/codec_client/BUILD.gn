@@ -23,5 +23,6 @@ source_set("libcodec_client"){
   deps = [
     "//bt/system/stack/mmc/proto:mmc_service_proto",
     "//bt/system/stack/mmc/proto:mmc_config_proto",
+    "//bt/system/stack/mmc/metrics:libmmc_metrics",
   ]
 }
