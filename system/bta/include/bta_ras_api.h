@@ -34,5 +34,13 @@ class RasServer {
 
 RasServer* GetRasServer();
 
+class RasClient {
+ public:
+  virtual ~RasClient() = default;
+  virtual void Initialize() = 0;
+};
+
+RasClient* GetRasClient();
+
 }  // namespace ras
 }  // namespace bluetooth
