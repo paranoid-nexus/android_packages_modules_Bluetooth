@@ -22,8 +22,8 @@
 #include <base/functional/bind.h>
 #include <base/strings/stringprintf.h>
 #include <bluetooth/log.h>
-#include <stddef.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <variant>
@@ -31,6 +31,7 @@
 
 #include "android_bluetooth_flags.h"
 #include "bta/dm/bta_dm_disc_int.h"
+#include "bta/dm/bta_dm_disc_legacy.h"
 #include "bta/include/bta_gatt_api.h"
 #include "bta/include/bta_sdp_api.h"
 #include "btif/include/btif_config.h"
@@ -193,17 +194,35 @@ gatt_interface_t& get_gatt_interface() { return *gatt_interface; }
 
 }  // namespace
 
-void bta_dm_disc_disable_search_and_disc() { bta_dm_disable_search_and_disc(); }
+void bta_dm_disc_disable_search_and_disc() {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_disable_search_and_disc();
+    return;
+  }
+  bta_dm_disable_search_and_disc();
+}
 
 void bta_dm_disc_gatt_cancel_open(const RawAddress& bd_addr) {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_gatt_cancel_open(bd_addr);
+    return;
+  }
   get_gatt_interface().BTA_GATTC_CancelOpen(0, bd_addr, false);
 }
 
 void bta_dm_disc_gatt_refresh(const RawAddress& bd_addr) {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_gatt_refresh(bd_addr);
+    return;
+  }
   get_gatt_interface().BTA_GATTC_Refresh(bd_addr);
 }
 
 void bta_dm_disc_remove_device(const RawAddress& bd_addr) {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_remove_device(bd_addr);
+    return;
+  }
   if (bta_dm_search_cb.state == BTA_DM_DISCOVER_ACTIVE &&
       bta_dm_search_cb.peer_bdaddr == bd_addr) {
     log::info(
@@ -214,9 +233,21 @@ void bta_dm_disc_remove_device(const RawAddress& bd_addr) {
   }
 }
 
-void bta_dm_disc_discover_next_device() { bta_dm_discover_next_device(); }
+void bta_dm_disc_discover_next_device() {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_discover_next_device();
+    return;
+  }
+  bta_dm_discover_next_device();
+}
 
-void bta_dm_disc_gattc_register() { bta_dm_gattc_register(); }
+void bta_dm_disc_gattc_register() {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_gattc_register();
+    return;
+  }
+  bta_dm_gattc_register();
+}
 
 static void bta_dm_observe_results_cb(tBTM_INQ_RESULTS* p_inq,
                                       const uint8_t* p_eir, uint16_t eir_len);
@@ -1011,6 +1042,9 @@ static void bta_dm_execute_queued_request() {
  *
  ******************************************************************************/
 bool bta_dm_is_search_request_queued() {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    return bta_dm_disc_legacy::bta_dm_is_search_request_queued();
+  }
   return bta_dm_search_cb.p_pending_search != NULL;
 }
 
@@ -1553,7 +1587,10 @@ static void bta_dm_remname_cback(const tBTM_REMOTE_DEV_NAME* p_remote_name) {
  *
  * Returns          char * - Pointer to the remote device name
  ******************************************************************************/
-const char* bta_dm_get_remname(void) {
+const char* bta_dm_get_remname() {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    return bta_dm_disc_legacy::bta_dm_get_remname();
+  }
   const char* p_name = (const char*)bta_dm_search_cb.peer_name;
 
   /* If the name isn't already stored, try retrieving from BTM */
@@ -1705,6 +1742,10 @@ static void bta_dm_start_scan(uint8_t duration_sec,
 
 void bta_dm_ble_scan(bool start, uint8_t duration_sec,
                      bool low_latency_scan = false) {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_ble_scan(start, duration_sec, low_latency_scan);
+    return;
+  }
   if (!start) {
     get_btm_client_interface().ble.BTM_BleObserve(false, 0, NULL, NULL, false);
     return;
@@ -1714,6 +1755,10 @@ void bta_dm_ble_scan(bool start, uint8_t duration_sec,
 }
 
 void bta_dm_ble_csis_observe(bool observe, tBTA_DM_SEARCH_CBACK* p_cback) {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_ble_csis_observe(observe, p_cback);
+    return;
+  }
   if (!observe) {
     bta_dm_search_cb.p_csis_scan_cback = NULL;
     BTM_BleOpportunisticObserve(false, NULL);
@@ -2242,6 +2287,10 @@ static void bta_dm_disc_reset() {
 }
 
 void bta_dm_disc_start(bool delay_close_gatt) {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_start(delay_close_gatt);
+    return;
+  }
   bta_dm_disc_reset();
   bta_dm_search_cb.search_timer = alarm_new("bta_dm_search.search_timer");
   bta_dm_search_cb.gatt_close_timer =
@@ -2250,6 +2299,10 @@ void bta_dm_disc_start(bool delay_close_gatt) {
 }
 
 void bta_dm_disc_acl_down(const RawAddress& bd_addr, tBT_TRANSPORT transport) {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_acl_down(bd_addr, transport);
+    return;
+  }
   switch (transport) {
     case BT_TRANSPORT_BR_EDR:
       if (bta_dm_search_cb.wait_disc &&
@@ -2270,21 +2323,40 @@ void bta_dm_disc_acl_down(const RawAddress& bd_addr, tBT_TRANSPORT transport) {
   }
 }
 
-void bta_dm_disc_stop() { bta_dm_disc_reset(); }
+void bta_dm_disc_stop() {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_stop();
+    return;
+  }
+  bta_dm_disc_reset();
+}
 
 void bta_dm_disc_start_device_discovery(tBTA_DM_SEARCH_CBACK* p_cback) {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_start_device_discovery(p_cback);
+    return;
+  }
   bta_dm_search_sm_execute(
       BTA_DM_API_SEARCH_EVT,
       std::make_unique<tBTA_DM_MSG>(tBTA_DM_API_SEARCH{.p_cback = p_cback}));
 }
 
 void bta_dm_disc_stop_device_discovery() {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_stop_device_discovery();
+    return;
+  }
   bta_dm_search_sm_execute(BTA_DM_API_SEARCH_CANCEL_EVT, nullptr);
 }
 
 void bta_dm_disc_start_service_discovery(service_discovery_callbacks cbacks,
                                          const RawAddress& bd_addr,
                                          tBT_TRANSPORT transport) {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_start_service_discovery(cbacks, bd_addr,
+                                                            transport);
+    return;
+  }
   bta_dm_search_sm_execute(
       BTA_DM_API_DISCOVER_EVT,
       std::make_unique<tBTA_DM_MSG>(tBTA_DM_API_DISCOVER{
@@ -2293,6 +2365,10 @@ void bta_dm_disc_start_service_discovery(service_discovery_callbacks cbacks,
 
 #define DUMPSYS_TAG "shim::legacy::bta::dm"
 void DumpsysBtaDmDisc(int fd) {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::DumpsysBtaDmDisc(fd);
+    return;
+  }
   auto copy = search_state_history_.Pull();
   LOG_DUMPSYS(fd, " last %zu search state transitions", copy.size());
   for (const auto& it : copy) {
