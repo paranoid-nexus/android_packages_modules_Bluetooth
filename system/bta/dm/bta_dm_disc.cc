@@ -22,8 +22,8 @@
 #include <base/functional/bind.h>
 #include <base/strings/stringprintf.h>
 #include <bluetooth/log.h>
-#include <stddef.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <variant>
@@ -31,6 +31,7 @@
 
 #include "android_bluetooth_flags.h"
 #include "bta/dm/bta_dm_disc_int.h"
+#include "bta/dm/bta_dm_disc_legacy.h"
 #include "bta/include/bta_gatt_api.h"
 #include "bta/include/bta_sdp_api.h"
 #include "btif/include/btif_config.h"
@@ -193,17 +194,35 @@ gatt_interface_t& get_gatt_interface() { return *gatt_interface; }
 
 }  // namespace
 
-void bta_dm_disc_disable_search_and_disc() { bta_dm_disable_search_and_disc(); }
+void bta_dm_disc_disable_search_and_disc() {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_disable_search_and_disc();
+    return;
+  }
+  bta_dm_disable_search_and_disc();
+}
 
 void bta_dm_disc_gatt_cancel_open(const RawAddress& bd_addr) {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_gatt_cancel_open(bd_addr);
+    return;
+  }
   get_gatt_interface().BTA_GATTC_CancelOpen(0, bd_addr, false);
 }
 
 void bta_dm_disc_gatt_refresh(const RawAddress& bd_addr) {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_gatt_refresh(bd_addr);
+    return;
+  }
   get_gatt_interface().BTA_GATTC_Refresh(bd_addr);
 }
 
 void bta_dm_disc_remove_device(const RawAddress& bd_addr) {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_remove_device(bd_addr);
+    return;
+  }
   if (bta_dm_search_cb.state == BTA_DM_DISCOVER_ACTIVE &&
       bta_dm_search_cb.peer_bdaddr == bd_addr) {
     log::info(
@@ -214,9 +233,21 @@ void bta_dm_disc_remove_device(const RawAddress& bd_addr) {
   }
 }
 
-void bta_dm_disc_discover_next_device() { bta_dm_discover_next_device(); }
+void bta_dm_disc_discover_next_device() {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_discover_next_device();
+    return;
+  }
+  bta_dm_discover_next_device();
+}
 
-void bta_dm_disc_gattc_register() { bta_dm_gattc_register(); }
+void bta_dm_disc_gattc_register() {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_gattc_register();
+    return;
+  }
+  bta_dm_gattc_register();
+}
 
 static void bta_dm_observe_results_cb(tBTM_INQ_RESULTS* p_inq,
                                       const uint8_t* p_eir, uint16_t eir_len);
@@ -356,8 +387,7 @@ static void bta_dm_discover(tBTA_DM_API_DISCOVER& discover) {
 
   log::info(
       "bta_dm_discovery: starting service discovery to {} , transport: {}",
-      ADDRESS_TO_LOGGABLE_CSTR(discover.bd_addr),
-      bt_transport_text(discover.transport));
+      discover.bd_addr, bt_transport_text(discover.transport));
   bta_dm_discover_services(discover.bd_addr);
 }
 
@@ -541,7 +571,7 @@ static void store_avrcp_profile_feature(tSDP_DISC_REC* sdp_rec) {
     log::info("Saving avrcp_features: 0x{:x}", avrcp_features);
   } else {
     log::info("Failed to store avrcp_features 0x{:x} for {}", avrcp_features,
-              ADDRESS_TO_LOGGABLE_CSTR(sdp_rec->remote_bd_addr));
+              sdp_rec->remote_bd_addr);
   }
 }
 
@@ -582,7 +612,7 @@ static void bta_dm_store_audio_profiles_version() {
                               sizeof(profile_version))) {
       } else {
         log::info("Failed to store peer profile version for {}",
-                  ADDRESS_TO_LOGGABLE_CSTR(sdp_rec->remote_bd_addr));
+                  sdp_rec->remote_bd_addr);
       }
     }
     audio_profile.store_audio_profile_feature(sdp_rec);
@@ -812,16 +842,10 @@ static void bta_dm_read_dis_cmpl(const RawAddress& addr,
 }
 #endif
 
-/*******************************************************************************
- *
- * Function         bta_dm_search_cmpl
- *
- * Description      Sends event to application
- *
- * Returns          void
- *
- ******************************************************************************/
-static void bta_dm_search_cmpl() {
+static void bta_dm_service_discovery_cmpl() {
+  // TODO: we shouldn't change search state, just service discovery state, but
+  // both state machines are now joined. This bug will be fixed in upcoming
+  // patches.
   bta_dm_search_set_state(BTA_DM_SEARCH_IDLE);
 
   uint16_t conn_id = bta_dm_search_cb.conn_id;
@@ -880,9 +904,6 @@ static void bta_dm_search_cmpl() {
     }
   }
 
-  if (bta_dm_search_cb.p_device_search_cback) {
-    bta_dm_search_cb.p_device_search_cback(BTA_DM_DISC_CMPL_EVT, nullptr);
-  }
   bta_dm_search_cb.gatt_disc_active = false;
 
 #if TARGET_FLOSS
@@ -892,6 +913,16 @@ static void bta_dm_search_cmpl() {
     return;
   }
 #endif
+
+  bta_dm_execute_queued_request();
+}
+
+static void bta_dm_search_cmpl() {
+  bta_dm_search_set_state(BTA_DM_SEARCH_IDLE);
+
+  if (bta_dm_search_cb.p_device_search_cback) {
+    bta_dm_search_cb.p_device_search_cback(BTA_DM_DISC_CMPL_EVT, nullptr);
+  }
 
   bta_dm_execute_queued_request();
 }
@@ -927,7 +958,7 @@ static void bta_dm_disc_result(tBTA_DM_SVC_RES& disc_result) {
     get_gatt_interface().BTA_GATTC_CancelOpen(0, bta_dm_search_cb.peer_bdaddr,
                                               true);
 
-    bta_dm_search_cmpl();
+    bta_dm_service_discovery_cmpl();
   }
 }
 
@@ -972,7 +1003,7 @@ static void bta_dm_queue_search(tBTA_DM_API_SEARCH& search) {
  ******************************************************************************/
 static void bta_dm_queue_disc(tBTA_DM_API_DISCOVER& discovery) {
   log::info("bta_dm_discovery: queuing service discovery to {}",
-            ADDRESS_TO_LOGGABLE_CSTR(discovery.bd_addr));
+            discovery.bd_addr);
   bta_dm_search_cb.pending_discovery_queue.push(discovery);
 }
 
@@ -1012,6 +1043,9 @@ static void bta_dm_execute_queued_request() {
  *
  ******************************************************************************/
 bool bta_dm_is_search_request_queued() {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    return bta_dm_disc_legacy::bta_dm_is_search_request_queued();
+  }
   return bta_dm_search_cb.p_pending_search != NULL;
 }
 
@@ -1197,7 +1231,7 @@ static void bta_dm_discover_name(const RawAddress& remote_bd_addr) {
   const tBT_TRANSPORT transport =
       bta_dm_determine_discovery_transport(remote_bd_addr);
 
-  log::verbose("BDA: {}", ADDRESS_TO_LOGGABLE_STR(remote_bd_addr));
+  log::verbose("BDA: {}", remote_bd_addr);
 
   bta_dm_search_cb.peer_bdaddr = remote_bd_addr;
 
@@ -1226,7 +1260,7 @@ static void bta_dm_discover_name(const RawAddress& remote_bd_addr) {
       bluetooth::common::init_flags::sdp_skip_rnr_if_known_is_enabled()) {
     log::debug(
         "Security record already known skipping read remote name peer:{}",
-        ADDRESS_TO_LOGGABLE_CSTR(remote_bd_addr));
+        remote_bd_addr);
     bta_dm_search_cb.name_discover_done = true;
   }
 
@@ -1287,8 +1321,7 @@ static void bta_dm_discover_services(const RawAddress& remote_bd_addr) {
 
   bool sdp_disable = HID_HostSDPDisable(remote_bd_addr);
   if (sdp_disable)
-    log::debug("peer:{} with HIDSDPDisable attribute.",
-               ADDRESS_TO_LOGGABLE_CSTR(remote_bd_addr));
+    log::debug("peer:{} with HIDSDPDisable attribute.", remote_bd_addr);
 
   /* if application wants to discover service and HIDSDPDisable attribute is
      false.
@@ -1321,7 +1354,7 @@ static void bta_dm_discover_services(const RawAddress& remote_bd_addr) {
       if (transport == BT_TRANSPORT_LE) {
         if (bta_dm_search_cb.services_to_search & BTA_BLE_SERVICE_MASK) {
           log::info("bta_dm_discovery: starting GATT discovery on {}",
-                    ADDRESS_TO_LOGGABLE_CSTR(bta_dm_search_cb.peer_bdaddr));
+                    bta_dm_search_cb.peer_bdaddr);
           // set the raw data buffer here
           memset(g_disc_raw_data_buf, 0, sizeof(g_disc_raw_data_buf));
           /* start GATT for service discovery */
@@ -1330,7 +1363,7 @@ static void bta_dm_discover_services(const RawAddress& remote_bd_addr) {
         }
       } else {
         log::info("bta_dm_discovery: starting SDP discovery on {}",
-                  ADDRESS_TO_LOGGABLE_CSTR(bta_dm_search_cb.peer_bdaddr));
+                  bta_dm_search_cb.peer_bdaddr);
         bta_dm_search_cb.sdp_results = false;
         bta_dm_find_services(bta_dm_search_cb.peer_bdaddr);
         return;
@@ -1502,8 +1535,7 @@ static void bta_dm_remname_cback(const tBTM_REMOTE_DEV_NAME* p_remote_name) {
   log::info(
       "Remote name request complete peer:{} btm_status:{} hci_status:{} "
       "name[0]:{:c} length:{}",
-      ADDRESS_TO_LOGGABLE_CSTR(p_remote_name->bd_addr),
-      btm_status_text(p_remote_name->status),
+      p_remote_name->bd_addr, btm_status_text(p_remote_name->status),
       hci_error_code_text(p_remote_name->hci_status),
       p_remote_name->remote_bd_name[0],
       strnlen((const char*)p_remote_name->remote_bd_name, BD_NAME_LEN));
@@ -1521,12 +1553,11 @@ static void bta_dm_remname_cback(const tBTM_REMOTE_DEV_NAME* p_remote_name) {
       log::info(
           "Assume command failed due to disconnection hci_status:{} peer:{}",
           hci_error_code_text(p_remote_name->hci_status),
-          ADDRESS_TO_LOGGABLE_CSTR(p_remote_name->bd_addr));
+          p_remote_name->bd_addr);
     } else {
       log::info(
           "Ignored remote name response for the wrong address exp:{} act:{}",
-          ADDRESS_TO_LOGGABLE_CSTR(bta_dm_search_cb.peer_bdaddr),
-          ADDRESS_TO_LOGGABLE_CSTR(p_remote_name->bd_addr));
+          bta_dm_search_cb.peer_bdaddr, p_remote_name->bd_addr);
       return;
     }
   }
@@ -1557,7 +1588,10 @@ static void bta_dm_remname_cback(const tBTM_REMOTE_DEV_NAME* p_remote_name) {
  *
  * Returns          char * - Pointer to the remote device name
  ******************************************************************************/
-const char* bta_dm_get_remname(void) {
+const char* bta_dm_get_remname() {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    return bta_dm_disc_legacy::bta_dm_get_remname();
+  }
   const char* p_name = (const char*)bta_dm_search_cb.peer_name;
 
   /* If the name isn't already stored, try retrieving from BTM */
@@ -1709,6 +1743,10 @@ static void bta_dm_start_scan(uint8_t duration_sec,
 
 void bta_dm_ble_scan(bool start, uint8_t duration_sec,
                      bool low_latency_scan = false) {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_ble_scan(start, duration_sec, low_latency_scan);
+    return;
+  }
   if (!start) {
     get_btm_client_interface().ble.BTM_BleObserve(false, 0, NULL, NULL, false);
     return;
@@ -1718,6 +1756,10 @@ void bta_dm_ble_scan(bool start, uint8_t duration_sec,
 }
 
 void bta_dm_ble_csis_observe(bool observe, tBTA_DM_SEARCH_CBACK* p_cback) {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_ble_csis_observe(observe, p_cback);
+    return;
+  }
   if (!observe) {
     bta_dm_search_cb.p_csis_scan_cback = NULL;
     BTM_BleOpportunisticObserve(false, NULL);
@@ -1867,7 +1909,7 @@ static void btm_dm_start_gatt_discovery(const RawAddress& bd_addr) {
       log::debug(
           "Use existing gatt client connection for discovery peer:{} "
           "transport:{} opportunistic:{:c}",
-          ADDRESS_TO_LOGGABLE_CSTR(bd_addr), bt_transport_text(BT_TRANSPORT_LE),
+          bd_addr, bt_transport_text(BT_TRANSPORT_LE),
           (kUseOpportunistic) ? 'T' : 'F');
       get_gatt_interface().BTA_GATTC_Open(bta_dm_search_cb.client_if, bd_addr,
                                           BTM_BLE_DIRECT_CONNECTION,
@@ -1876,7 +1918,7 @@ static void btm_dm_start_gatt_discovery(const RawAddress& bd_addr) {
       log::debug(
           "Opening new gatt client connection for discovery peer:{} "
           "transport:{} opportunistic:{:c}",
-          ADDRESS_TO_LOGGABLE_CSTR(bd_addr), bt_transport_text(BT_TRANSPORT_LE),
+          bd_addr, bt_transport_text(BT_TRANSPORT_LE),
           (!kUseOpportunistic) ? 'T' : 'F');
       get_gatt_interface().BTA_GATTC_Open(bta_dm_search_cb.client_if, bd_addr,
                                           BTM_BLE_DIRECT_CONNECTION,
@@ -1896,9 +1938,8 @@ static void btm_dm_start_gatt_discovery(const RawAddress& bd_addr) {
  ******************************************************************************/
 static void bta_dm_proc_open_evt(tBTA_GATTC_OPEN* p_data) {
   log::verbose("DM Search state= {} search_cb.peer_dbaddr:{} connected_bda={}",
-               bta_dm_search_get_state(),
-               ADDRESS_TO_LOGGABLE_STR(bta_dm_search_cb.peer_bdaddr),
-               ADDRESS_TO_LOGGABLE_STR(p_data->remote_bda));
+               bta_dm_search_get_state(), bta_dm_search_cb.peer_bdaddr,
+               p_data->remote_bda);
 
   log::debug("BTA_GATTC_OPEN_EVT conn_id = {} client_if={} status = {}",
              p_data->conn_id, p_data->client_if, p_data->status);
@@ -2247,6 +2288,10 @@ static void bta_dm_disc_reset() {
 }
 
 void bta_dm_disc_start(bool delay_close_gatt) {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_start(delay_close_gatt);
+    return;
+  }
   bta_dm_disc_reset();
   bta_dm_search_cb.search_timer = alarm_new("bta_dm_search.search_timer");
   bta_dm_search_cb.gatt_close_timer =
@@ -2255,6 +2300,10 @@ void bta_dm_disc_start(bool delay_close_gatt) {
 }
 
 void bta_dm_disc_acl_down(const RawAddress& bd_addr, tBT_TRANSPORT transport) {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_acl_down(bd_addr, transport);
+    return;
+  }
   switch (transport) {
     case BT_TRANSPORT_BR_EDR:
       if (bta_dm_search_cb.wait_disc &&
@@ -2275,21 +2324,40 @@ void bta_dm_disc_acl_down(const RawAddress& bd_addr, tBT_TRANSPORT transport) {
   }
 }
 
-void bta_dm_disc_stop() { bta_dm_disc_reset(); }
+void bta_dm_disc_stop() {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_stop();
+    return;
+  }
+  bta_dm_disc_reset();
+}
 
 void bta_dm_disc_start_device_discovery(tBTA_DM_SEARCH_CBACK* p_cback) {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_start_device_discovery(p_cback);
+    return;
+  }
   bta_dm_search_sm_execute(
       BTA_DM_API_SEARCH_EVT,
       std::make_unique<tBTA_DM_MSG>(tBTA_DM_API_SEARCH{.p_cback = p_cback}));
 }
 
 void bta_dm_disc_stop_device_discovery() {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_stop_device_discovery();
+    return;
+  }
   bta_dm_search_sm_execute(BTA_DM_API_SEARCH_CANCEL_EVT, nullptr);
 }
 
 void bta_dm_disc_start_service_discovery(service_discovery_callbacks cbacks,
                                          const RawAddress& bd_addr,
                                          tBT_TRANSPORT transport) {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::bta_dm_disc_start_service_discovery(cbacks, bd_addr,
+                                                            transport);
+    return;
+  }
   bta_dm_search_sm_execute(
       BTA_DM_API_DISCOVER_EVT,
       std::make_unique<tBTA_DM_MSG>(tBTA_DM_API_DISCOVER{
@@ -2298,6 +2366,10 @@ void bta_dm_disc_start_service_discovery(service_discovery_callbacks cbacks,
 
 #define DUMPSYS_TAG "shim::legacy::bta::dm"
 void DumpsysBtaDmDisc(int fd) {
+  if (!IS_FLAG_ENABLED(separate_service_and_device_discovery)) {
+    bta_dm_disc_legacy::DumpsysBtaDmDisc(fd);
+    return;
+  }
   auto copy = search_state_history_.Pull();
   LOG_DUMPSYS(fd, " last %zu search state transitions", copy.size());
   for (const auto& it : copy) {
