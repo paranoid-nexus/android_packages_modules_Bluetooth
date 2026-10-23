@@ -97,7 +97,11 @@ static constexpr uint8_t kMaxRetryCounterForCsEnable = 0x03;
 static constexpr uint16_t kCommandRetryIntervalMs = 300;  // 300 ms
 static constexpr uint16_t kInvalidConnInterval = 0;  // valid value is from 0x0006 to 0x0C80
 static constexpr uint16_t kDefaultRasMtu = 247;      // Section 3.1.2 of RAP 1.0
-static constexpr uint8_t kAttHeaderSize = 5;         // Section 3.2.2.1 of RAS 1.0
+// ATT Handle Value Notification/Indication value length is limited by ATT_MTU minus
+// the ATT opcode (1 octet) and attribute handle (2 octets).
+static constexpr uint8_t kAttHandleValueHeaderSize = 3;
+// Keep RAS fragments below GATT_MAX_ATTR_LEN as enforced by BTA_GATTS_HandleValueIndication().
+static constexpr uint16_t kMaxGattAttributeValueSize = 512;
 static constexpr uint8_t kRasSegmentHeaderSize = 1;
 static constexpr uint16_t kEnableSecurityTimeoutMs = 10000;  // 10s
 static constexpr uint16_t kProcedureScheduleGuardMs = 1000;  // 1s
@@ -254,6 +258,8 @@ struct DistanceMeasurementManagerImpl::impl : bluetooth::hal::RangingHalCallback
     uint16_t max_procedure_count = 1;
     std::unordered_map<uint32_t, CsTrackerSession> sessions;
     std::unique_ptr<os::Alarm> procedure_schedule_guard_alarm = nullptr;
+    uint32_t calculated_schedule_interval_ms = kDefaultIntervalMs;
+    std::chrono::steady_clock::time_point last_enable_sent_time;
     int reflector_rssi_sum = 0;
     int reflector_rssi_count = 0;
     uint8_t min_main_mode_steps = 0;
@@ -518,6 +524,17 @@ struct DistanceMeasurementManagerImpl::impl : bluetooth::hal::RangingHalCallback
        if (get_cs_procedure_settings(mFrequency, &cs_proc_setting) &&
            get_cs_config_settings(mCsSecurityLevel, &cs_config_setting) &&
 	   (set_cs_params_.find(connection_handle) == set_cs_params_.end())) {
+
+         if (cs_requester_trackers_.find(connection_handle) != cs_requester_trackers_.end()) {
+           auto& tracker = cs_requester_trackers_[connection_handle];
+           if (tracker.used_config_id != kInvalidConfigId) {
+             log::info("Current used_config_id={}, new config_id from security level={}",
+                      tracker.used_config_id, cs_config_setting.config_id);
+             tracker.used_config_id = kInvalidConfigId;
+             log::info("Security level changed, invalidated config to force recreation");
+           }
+         }
+
          set_cs_params_[connection_handle].address = cs_remote_address;
 	 set_cs_params_[connection_handle].cs_conf_settings.push_back(cs_config_setting);
 	 set_cs_params_[connection_handle].cs_proc_settings.push_back(cs_proc_setting);
@@ -792,7 +809,10 @@ struct DistanceMeasurementManagerImpl::impl : bluetooth::hal::RangingHalCallback
                                          ChannelSoundingStopReason::REASON_LOCAL_APP_REQUEST);
         }
         it->second.state = CsTrackerState::HOLD;
-        it->second.used_config_id = kInvalidConfigId;
+        // Only clear config_id if procedure disable is not in progress (no pending retry)
+        if (!it->second.procedure_disable_in_progress) {
+          it->second.used_config_id = kInvalidConfigId;
+        }
 	  /*
 	  if (ranging_hal_->IsBound())
 	    ranging_hal_->close(connection_handle);
@@ -871,6 +891,7 @@ struct DistanceMeasurementManagerImpl::impl : bluetooth::hal::RangingHalCallback
     log::info("address:{}", address);
     for (auto it = cs_requester_trackers_.begin(); it != cs_requester_trackers_.end();) {
       if (it->second.address == address) {
+        uint16_t connection_handle = it->first;
         if (it->second.procedure_schedule_guard_alarm != nullptr) {
           it->second.procedure_schedule_guard_alarm->Cancel();
           it->second.procedure_schedule_guard_alarm.reset();
@@ -945,9 +966,19 @@ struct DistanceMeasurementManagerImpl::impl : bluetooth::hal::RangingHalCallback
     auto it = gatt_mtus_.find(connection_handle);
     uint16_t mtu = kDefaultRasMtu;
     if (it != gatt_mtus_.end()) {
-      mtu = gatt_mtus_[connection_handle];
+      mtu = it->second;
     }
-    return mtu - kAttHeaderSize - kRasSegmentHeaderSize;
+
+    if (mtu <= kAttHandleValueHeaderSize + kRasSegmentHeaderSize) {
+      log::warn("Invalid RAS MTU {}, fallback to default {}", mtu, kDefaultRasMtu);
+      mtu = kDefaultRasMtu;
+    }
+
+    uint16_t max_gatt_value_size = mtu - kAttHandleValueHeaderSize;
+    max_gatt_value_size = std::min(max_gatt_value_size, kMaxGattAttributeValueSize);
+
+    uint16_t raw_payload_size = max_gatt_value_size - kRasSegmentHeaderSize;
+    return raw_payload_size;
   }
 
   void handle_ras_server_disconnected(const Address& identity_address, uint16_t connection_handle) {
@@ -1424,6 +1455,7 @@ struct DistanceMeasurementManagerImpl::impl : bluetooth::hal::RangingHalCallback
     cs_tracker.state = CsTrackerState::STOPPED;
     cs_tracker.disable_due_to_ras_packets_delayed = false;
     cs_tracker.procedure_data_list.clear();
+    cs_tracker.proc_start_timestampMs = 0;  // Reset for fresh start on next session
   }
 
   void handle_cs_setup_failure(
@@ -1446,7 +1478,7 @@ struct DistanceMeasurementManagerImpl::impl : bluetooth::hal::RangingHalCallback
   }
 
   void send_le_cs_procedure_enable(uint16_t connection_handle, Enable enable) {
-    log::debug("cmd {}", enable);
+    log::debug("Connection 0x{:04x}: cmd {}", connection_handle, enable);
     auto it = cs_requester_trackers_.find(connection_handle);
     if (it == cs_requester_trackers_.end()) {
       log::warn("Can't find cs tracker for connection {}", connection_handle);
@@ -1462,8 +1494,48 @@ struct DistanceMeasurementManagerImpl::impl : bluetooth::hal::RangingHalCallback
         return;
       }
 
+      if (it->second.used_config_id == kInvalidConfigId) {
+        log::warn("config_id is invalid, skip procedure enable for connection {}", connection_handle);
+        return;
+      }
+
+      auto now = std::chrono::steady_clock::now();
+      auto time_since_last_enable = std::chrono::duration_cast<std::chrono::milliseconds>(
+          now - it->second.last_enable_sent_time).count();
+
+      bool procedures_completed = (it->second.n_procedure_count > 1 &&
+                                   it->second.procedure_counting_after_enable == it->second.n_procedure_count);
+
+      uint32_t min_interval;
+      if (procedures_completed) {
+        min_interval = 200;
+        log::info("Connection 0x{:04x}: {} procedures completed, using short interval {} ms",
+                  connection_handle, it->second.n_procedure_count, min_interval);
+      } else {
+        min_interval = (it->second.calculated_schedule_interval_ms > 0) ?
+                        it->second.calculated_schedule_interval_ms :
+                        it->second.interval_ms;
+      }
+      
+      if (time_since_last_enable < min_interval && 
+          it->second.last_enable_sent_time != std::chrono::steady_clock::time_point()) {
+        log::warn("Connection 0x{:04x}: Blocking enable - only {} ms since last enable, need {} ms",
+                  connection_handle, time_since_last_enable, min_interval);
+        
+        uint32_t remaining_time = min_interval - time_since_last_enable;
+        it->second.procedure_schedule_guard_alarm->Cancel();
+        it->second.procedure_schedule_guard_alarm->Schedule(
+                common::Bind(&impl::send_le_cs_procedure_enable, common::Unretained(this),
+                             connection_handle, Enable::ENABLED),
+                std::chrono::milliseconds(remaining_time));
+        log::info("Connection 0x{:04x}: Rescheduled enable after {} ms", 
+                  connection_handle, remaining_time);
+        return;
+      }
+
+      it->second.last_enable_sent_time = now;
       it->second.state = CsTrackerState::WAIT_FOR_PROCEDURE_ENABLED;
-    } else {  // Enable::DISABLE
+    } else {
       if (it->second.procedure_disable_in_progress) {
         log::info("procedure disable already in progress for state {}.", (int)it->second.state);
         return;
@@ -1475,9 +1547,14 @@ struct DistanceMeasurementManagerImpl::impl : bluetooth::hal::RangingHalCallback
         log::info("no procedure disable command needed for state {}.", (int)it->second.state);
         return;
       }
+      if (it->second.used_config_id == kInvalidConfigId) {
+        log::warn("config_id is invalid, skip procedure disable for connection {}", connection_handle);
+        it->second.procedure_disable_in_progress = false;
+        return;
+      }
       it->second.procedure_disable_in_progress = true;
     }
-    
+
     hci_layer_->EnqueueCommand(
             LeCsProcedureEnableBuilder::Create(connection_handle, it->second.used_config_id,
                                                enable),
@@ -1777,8 +1854,8 @@ struct DistanceMeasurementManagerImpl::impl : bluetooth::hal::RangingHalCallback
         cs_responder_trackers_[connection_handle].used_config_id = config_id;
       }
     }
-    CsTracker* live_tracker = get_live_tracker(connection_handle, config_id, valid_requester_states,
-                                               valid_responder_states);
+    CsTracker* live_tracker = get_live_tracker(
+            connection_handle, config_id, valid_requester_states, valid_responder_states, true);
     if (live_tracker == nullptr) {
       log::warn("Can't find cs tracker for connection_handle {}", connection_handle);
       return;
@@ -1912,7 +1989,8 @@ struct DistanceMeasurementManagerImpl::impl : bluetooth::hal::RangingHalCallback
   }
 
   CsTracker* get_live_tracker(uint16_t connection_handle, uint8_t config_id,
-                              uint8_t valid_requester_states, uint8_t valid_responder_states) {
+                              uint8_t valid_requester_states, uint8_t valid_responder_states,
+                              bool check_config_id = true) {
     // CAVEAT: if the remote is sending request with the same config id, the behavior is undefined.
     auto req_it = cs_requester_trackers_.find(connection_handle);
     if (req_it != cs_requester_trackers_.end() && req_it->second.state != CsTrackerState::STOPPED &&
@@ -1921,14 +1999,14 @@ struct DistanceMeasurementManagerImpl::impl : bluetooth::hal::RangingHalCallback
       if (req_it->second.state == CsTrackerState::WAIT_FOR_CONFIG_COMPLETE) {
         req_config_id = req_it->second.requesting_config_id;
       }
-      if (req_config_id == config_id) {
+      if (!check_config_id || req_config_id == config_id) {
         return &(req_it->second);
       }
     }
 
     auto res_it = cs_responder_trackers_.find(connection_handle);
     if (res_it != cs_responder_trackers_.end() &&
-        (res_it->second.used_config_id == kInvalidConfigId ||
+        (!check_config_id || res_it->second.used_config_id == kInvalidConfigId ||
          res_it->second.used_config_id == config_id) &&
         (valid_responder_states == static_cast<uint8_t>(CsTrackerState::UNSPECIFIED) ||
          (valid_responder_states & static_cast<uint8_t>(res_it->second.state)) != 0)) {
@@ -2019,31 +2097,38 @@ struct DistanceMeasurementManagerImpl::impl : bluetooth::hal::RangingHalCallback
               static_cast<uint8_t>(CsTrackerState::INIT) |
               static_cast<uint8_t>(CsTrackerState::STARTED) |
               static_cast<uint8_t>(CsTrackerState::WAIT_FOR_PROCEDURE_ENABLED);
+      // Don't check the config id here: the remote may have created multiple configs
+      // (e.g. config_id 0, 1, 2) before enabling an earlier one, and the tracker's
+      // used_config_id only reflects the most recently created config. Applies to both
+      // the requester and responder trackers - see get_live_tracker().
       live_tracker = get_live_tracker(connection_handle, config_id, valid_requester_states,
-                                      valid_responder_states);
+                                      valid_responder_states, /*check_config_id=*/false);
       if (live_tracker == nullptr) {
         log::error("enable - no tracker is available for {}", connection_handle);
         return;
       }
       if (live_tracker->used_config_id != config_id) {
-        log::warn("config_id {} doesn't match the assigned one {}.", config_id,
+        log::warn("config_id {} doesn't match the assigned one {}, updating it.", config_id,
                   live_tracker->used_config_id);
-        return;
+        live_tracker->used_config_id = config_id;
       }
 
-      // maybe dead code, leave it here for safe. controller may never send 'ENABLED' with error.
       if (live_tracker->local_start && event_view.GetStatus() != ErrorCode::SUCCESS) {
         log::warn("Received ENABLED procedure with error code {}. Retry counter {}",
                   ErrorCodeText(event_view.GetStatus()), live_tracker->retry_counter_for_cs_enable);
         if (live_tracker->retry_counter_for_cs_enable++ >= kMaxRetryCounterForCsEnable) {
           handle_cs_setup_failure(connection_handle, REASON_INTERNAL_ERROR);
         } else {
+          uint32_t retry_interval = (live_tracker->calculated_schedule_interval_ms > 0) ?
+                                     live_tracker->calculated_schedule_interval_ms :
+                                     live_tracker->interval_ms;
           live_tracker->procedure_schedule_guard_alarm->Cancel();
-          log::info("schedule next procedure enable after {} ms", live_tracker->interval_ms);
+          log::info("Connection 0x{:04x}: Retry procedure enable after {} ms",
+                    connection_handle, retry_interval);
           live_tracker->procedure_schedule_guard_alarm->Schedule(
                   common::Bind(&impl::send_le_cs_procedure_enable, common::Unretained(this),
                                connection_handle, Enable::ENABLED),
-                  std::chrono::milliseconds(live_tracker->interval_ms));
+                  std::chrono::milliseconds(retry_interval));
         }
         return;
       }
@@ -2060,20 +2145,27 @@ struct DistanceMeasurementManagerImpl::impl : bluetooth::hal::RangingHalCallback
       live_tracker->max_procedure_len = event_view.GetMaxProcedureLen();
       live_tracker->procedure_counting_after_enable = 0;
       if (live_tracker->local_start) {
-        uint32_t schedule_interval = live_tracker->interval_ms;
+        live_tracker->calculated_schedule_interval_ms = live_tracker->interval_ms;
         if (live_tracker->n_procedure_count > 1) {
-          schedule_interval = live_tracker->n_procedure_count * event_view.GetProcedureInterval() *
-                                      live_tracker->conn_interval_ * kConnIntervalUnitMs +
-                              kProcedureScheduleGuardMs;
-          log::debug("guard interval is {} ms", schedule_interval);
+          live_tracker->calculated_schedule_interval_ms = 
+                  live_tracker->n_procedure_count * event_view.GetProcedureInterval() *
+                  live_tracker->conn_interval_ * kConnIntervalUnitMs +
+                  kProcedureScheduleGuardMs;
+          log::info("Connection 0x{:04x}: Calculated guard interval {} ms based on "
+                    "n_procedure_count={}, procedure_interval={}, conn_interval={}",
+                    connection_handle, live_tracker->calculated_schedule_interval_ms,
+                    live_tracker->n_procedure_count, event_view.GetProcedureInterval(),
+                    live_tracker->conn_interval_);
         }
+
         if (live_tracker->n_procedure_count >= 1) {
           live_tracker->procedure_schedule_guard_alarm->Cancel();
-          log::info("schedule next procedure enable after {} ms", schedule_interval);
+          log::info("Connection 0x{:04x}: Scheduling independent timer with interval {} ms",
+                    connection_handle, live_tracker->calculated_schedule_interval_ms);
           live_tracker->procedure_schedule_guard_alarm->Schedule(
                   common::Bind(&impl::send_le_cs_procedure_enable, common::Unretained(this),
                                connection_handle, Enable::ENABLED),
-                  std::chrono::milliseconds(schedule_interval));
+                  std::chrono::milliseconds(live_tracker->calculated_schedule_interval_ms));
         }
         uint16_t subevent_len = event_view.GetSubeventLen();
         if (live_tracker->requester_metrics_->min_subevent_len > subevent_len) {
@@ -2102,9 +2194,13 @@ struct DistanceMeasurementManagerImpl::impl : bluetooth::hal::RangingHalCallback
           ranging_hal_->UpdateProcedureEnableConfig(connection_handle, event_view);
         }
       }
-      struct timeval tv;
-      gettimeofday(&tv, NULL);
-      live_tracker->proc_start_timestampMs = tv.tv_sec*1e6*1ll + tv.tv_usec*1ll;
+      // Only initialize timestamp once per session for BCSALGO continuity
+      if (live_tracker->proc_start_timestampMs == 0) {
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        live_tracker->proc_start_timestampMs = tv.tv_sec*1e6*1ll + tv.tv_usec*1ll;
+        log::debug("Connection 0x{:04x}: proc_start_timestampMs initialized", connection_handle);
+      }
     } else if (event_view.GetState() == Enable::DISABLED) {
       if (event_view.GetStatus() == ErrorCode::SUCCESS) {
         // local or remote host requested it.
@@ -2112,7 +2208,7 @@ struct DistanceMeasurementManagerImpl::impl : bluetooth::hal::RangingHalCallback
         valid_requester_states |= static_cast<uint8_t>(CsTrackerState::STOPPED);
         uint8_t valid_responder_states = static_cast<uint8_t>(CsTrackerState::STARTED);
         live_tracker = get_live_tracker(connection_handle, config_id, valid_requester_states,
-                                        valid_responder_states);
+                                        valid_responder_states, true);
         if (live_tracker == nullptr) {
           auto it = cs_requester_trackers_.find(connection_handle);
           if (it != cs_requester_trackers_.end() && it->second.state == CsTrackerState::HOLD) {
@@ -2146,6 +2242,10 @@ struct DistanceMeasurementManagerImpl::impl : bluetooth::hal::RangingHalCallback
         }
         live_tracker->procedure_disable_in_progress = false;
         reset_tracker_on_stopped(*live_tracker);
+        // Clear config_id if tracker is in HOLD state after successful disable
+        if (live_tracker->state == CsTrackerState::HOLD) {
+          live_tracker->used_config_id = kInvalidConfigId;
+        }
       } else {
         auto req_it = cs_requester_trackers_.find(connection_handle);
         if (req_it != cs_requester_trackers_.end() &&
@@ -2159,12 +2259,16 @@ struct DistanceMeasurementManagerImpl::impl : bluetooth::hal::RangingHalCallback
                     connection_handle, REASON_INTERNAL_ERROR,
                     ChannelSoundingStopReason::REASON_PROCEDURE_ENABLE_COMPLETE_FAILED);
           } else {
+            uint32_t retry_interval = (req_it->second.calculated_schedule_interval_ms > 0) ?
+                                       req_it->second.calculated_schedule_interval_ms :
+                                       req_it->second.interval_ms;
             req_it->second.procedure_schedule_guard_alarm->Cancel();
-            log::info("schedule next procedure enable after {} ms", req_it->second.interval_ms);
+            log::info("Connection 0x{:04x}: Retry procedure enable after {} ms",
+                      connection_handle, retry_interval);
             req_it->second.procedure_schedule_guard_alarm->Schedule(
                     common::Bind(&impl::send_le_cs_procedure_enable, common::Unretained(this),
                                  connection_handle, Enable::ENABLED),
-                    std::chrono::milliseconds(req_it->second.interval_ms));
+                    std::chrono::milliseconds(retry_interval));
           }
         }
       }
@@ -2201,7 +2305,7 @@ struct DistanceMeasurementManagerImpl::impl : bluetooth::hal::RangingHalCallback
       }
       connection_handle = cs_event_result.GetConnectionHandle();
       live_tracker = get_live_tracker(connection_handle, cs_event_result.GetConfigId(),
-                                      valid_requester_states, valid_responder_states);
+                                      valid_requester_states, valid_responder_states, true);
       if (live_tracker == nullptr) {
         log::error("no live tracker is available for {}", connection_handle);
         return;
@@ -2252,7 +2356,7 @@ struct DistanceMeasurementManagerImpl::impl : bluetooth::hal::RangingHalCallback
       }
       connection_handle = cs_event_result.GetConnectionHandle();
       live_tracker = get_live_tracker(connection_handle, cs_event_result.GetConfigId(),
-                                      valid_requester_states, valid_responder_states);
+                                      valid_requester_states, valid_responder_states, true);
       procedure_done_status = cs_event_result.GetProcedureDoneStatus();
       subevent_done_status = cs_event_result.GetSubeventDoneStatus();
       procedure_abort_reason = cs_event_result.GetProcedureAbortReason();
