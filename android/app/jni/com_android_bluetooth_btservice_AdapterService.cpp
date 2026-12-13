@@ -979,12 +979,17 @@ static bool initNative(JNIEnv* env, jobject obj, jboolean isGuest, jboolean isCo
 }
 
 static bool cleanupNative(JNIEnv* env, jobject /* obj */) {
-  std::unique_lock<std::shared_timed_mutex> lock(jniObjMutex);
-
   log::verbose("");
 
+  // bluetooth_cleanup() synchronously shuts down the jni thread and waits for it
+  // to drain its queue. Every callback on that thread takes a shared lock on
+  // jniObjMutex, so holding the unique lock here would deadlock until
+  // MessageLoopThread::Suspend() asserts. Take the lock only after cleanup,
+  // when no more callbacks can run, to release the JNI global refs.
   bluetooth_cleanup();
   log::info("return from cleanup");
+
+  std::unique_lock<std::shared_timed_mutex> lock(jniObjMutex);
 
   if (sJniCallbacksObj) {
     env->DeleteGlobalRef(sJniCallbacksObj);
@@ -1646,6 +1651,15 @@ static void requestMaximumTxDataLengthNative(JNIEnv* env, jobject /* obj */, jby
   sBluetoothSocketInterface->request_max_tx_data_length(bd_addr);
 }
 
+static jboolean setLeCocMpsNative(JNIEnv* /* env */, jobject /* obj */, jint callingUid,
+                                  jint mps) {
+  if (!sBluetoothSocketInterface || !sBluetoothSocketInterface->set_le_coc_mps) {
+    return JNI_FALSE;
+  }
+
+  return sBluetoothSocketInterface->set_le_coc_mps(callingUid, mps) ? JNI_TRUE : JNI_FALSE;
+}
+
 static int getMetricIdNative(JNIEnv* env, jobject /* obj */, jbyteArray address) {
   log::verbose("");
   if (!sBluetoothInterface) {
@@ -2029,6 +2043,7 @@ static int register_com_android_bluetooth_btservice_AdapterService(JNIEnv* env) 
            reinterpret_cast<void*>(createSocketChannelNative)},
           {"requestMaximumTxDataLengthNative", "([B)V",
            reinterpret_cast<void*>(requestMaximumTxDataLengthNative)},
+          {"setLeCocMpsNative", "(II)Z", reinterpret_cast<void*>(setLeCocMpsNative)},
           {"allowLowLatencyAudioNative", "(Z[B)Z",
            reinterpret_cast<void*>(allowLowLatencyAudioNative)},
           {"metadataChangedNative", "([BI[B)V", reinterpret_cast<void*>(metadataChangedNative)},
